@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""Compute per-case Dice (by gt label) and lesion-level recall for GT vs prediction."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+from pathlib import Path
+from typing import Iterable
+
+import numpy as np
+from scipy import ndimage as ndi
+from skimage.measure import _moments
+
+
+def normalize_case_name(name: str) -> str:
+    return name if name.endswith(".nii.gz") else f"{name}.nii.gz"
+
+
+def load_nifti_array(path: Path) -> np.ndarray:
+    try:
+        import nibabel as nib
+
+        return np.asarray(nib.load(str(path)).get_fdata())
+    except Exception:
+        import SimpleITK as sitk
+
+        image = sitk.ReadImage(str(path))
+        return sitk.GetArrayFromImage(image)
+
+
+def load_nifti_array_and_spacing(path: Path) -> tuple[np.ndarray, tuple[float, float, float]]:
+    try:
+        import nibabel as nib
+
+        img = nib.load(str(path))
+        data = np.asarray(img.get_fdata())
+        spacing_xyz = img.header.get_zooms()[:3]
+        data = np.transpose(data, (2, 1, 0))
+        spacing_zyx = (spacing_xyz[2], spacing_xyz[1], spacing_xyz[0])
+        return data, spacing_zyx
+    except Exception:
+        import SimpleITK as sitk
+
+        image = sitk.ReadImage(str(path))
+        data = sitk.GetArrayFromImage(image)
+        spacing_xyz = image.GetSpacing()
+        spacing_zyx = (spacing_xyz[2], spacing_xyz[1], spacing_xyz[0])
+        return data, spacing_zyx
+
+
+def iter_cases(folder: Path) -> dict[str, Path]:
+    return {p.name: p for p in sorted(folder.glob("*.nii.gz"))}
+
+
+def dice_score(gt_mask: np.ndarray, pred_mask: np.ndarray) -> float:
+    gt_sum = int(gt_mask.sum())
+    pred_sum = int(pred_mask.sum())
+    if gt_sum == 0 and pred_sum == 0:
+        return 1.0
+    if gt_sum == 0 or pred_sum == 0:
+        return 0.0
+    inter = int(np.logical_and(gt_mask, pred_mask).sum())
+    return 2.0 * inter / (gt_sum + pred_sum)
+
+
+def _connectivity_structure(ndim: int) -> np.ndarray:
+    if ndim == 1:
+        return np.ones((3,), dtype=bool)
+    if ndim == 2:
+        return np.ones((3, 3), dtype=bool)
+    if ndim == 3:
+        return np.ones((3, 3, 3), dtype=bool)  # 26??
+    return np.ones((3,) * ndim, dtype=bool)
+
+
+def calculate_max_minor_length(binary_image: np.ndarray, spacing: tuple[float, float]) -> float:
+    ndim = binary_image.ndim
+    if ndim != 2:
+        raise TypeError("binary_image should be 2D")
+    nor_label_image = ndi.zoom(binary_image, (spacing[0], spacing[1]), order=0)
+    slices = ndi.find_objects(nor_label_image, max_label=1)
+    if not slices or slices[0] is None:
+        return 0.0
+    sl = slices[0]
+    image = nor_label_image[sl] == 1
+    M = _moments.moments(image.astype(np.uint8), 3)
+    local_centroid = tuple(M[tuple(np.eye(ndim, dtype=int))] / M[(0,) * ndim])
+    mu = _moments.moments_central(image.astype(np.uint8), local_centroid, order=3)
+    T_value = _moments.inertia_tensor(image, mu)
+    inertia_tensor_eigvals = _moments.inertia_tensor_eigvals(image, T=T_value)
+    minor_axis_length = 4 * math.sqrt(inertia_tensor_eigvals[-1])
+    return float(minor_axis_length)
+
+
+def lesion_short_axis_mm(lesion_mask: np.ndarray, spacing_zyx: tuple[float, float, float]) -> float:
+    if int(lesion_mask.sum()) == 0:
+        return 0.0
+    # ?????????????????evaluation.py ??
+    z_sums = np.sum(lesion_mask, axis=(1, 2))
+    max_z = int(np.argmax(z_sums))
+    max_slice = lesion_mask[max_z].astype(np.uint8)
+    return calculate_max_minor_length(max_slice, (spacing_zyx[1], spacing_zyx[2]))
+
+
+def iter_gt_lesions(
+    gt_mask: np.ndarray,
+    spacing_zyx: tuple[float, float, float],
+    min_short_axis_mm: float,
+) -> list[np.ndarray]:
+    structure = _connectivity_structure(gt_mask.ndim)
+    labeled, num = ndi.label(gt_mask, structure=structure)
+    lesions: list[np.ndarray] = []
+    for lesion_id in range(1, num + 1):
+        lesion_mask = labeled == lesion_id
+        if lesion_short_axis_mm(lesion_mask, spacing_zyx) > min_short_axis_mm:
+            lesions.append(lesion_mask)
+    return lesions
+
+
+def pred_components_overlapping_gt(pred_bin: np.ndarray, gt_mask: np.ndarray) -> np.ndarray:
+    structure = _connectivity_structure(pred_bin.ndim)  #  ?pred_bin?????????????
+    labeled, num = ndi.label(pred_bin, structure=structure)
+    if num == 0:
+        return np.zeros_like(pred_bin, dtype=bool)
+    keep = np.zeros_like(pred_bin, dtype=bool)
+    for comp_id in range(1, num + 1):
+        comp_mask = labeled == comp_id
+        if np.logical_and(comp_mask, gt_mask).any():
+            keep |= comp_mask   # ???????? ?????gt_mask????????????????? keep
+    return keep
+
+
+def pred_components_for_label(
+    pred_bin: np.ndarray, gt: np.ndarray, label: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """????????????????????"""
+    structure = _connectivity_structure(pred_bin.ndim)
+    labeled, num = ndi.label(pred_bin, structure=structure)
+    if num == 0:
+        empty = np.zeros_like(pred_bin, dtype=bool)
+        return empty, empty
+    pure = np.zeros_like(pred_bin, dtype=bool)
+    mixed = np.zeros_like(pred_bin, dtype=bool)
+    for comp_id in range(1, num + 1):
+        comp_mask = labeled == comp_id
+        overlap_labels = set(np.unique(gt[comp_mask]))
+        overlap_labels.discard(0)
+        if not overlap_labels or label not in overlap_labels:
+            continue
+        if overlap_labels == {label}:
+            pure |= comp_mask
+        else:
+            mixed |= comp_mask
+    return pure, mixed
+
+
+def mean_lesion_dice(
+    gt_mask: np.ndarray,
+    pred_pure: np.ndarray,
+    pred_mixed: np.ndarray,
+    spacing_zyx: tuple[float, float, float],
+    min_short_axis_mm: float,
+) -> tuple[float | None, int, int]:
+    lesions = iter_gt_lesions(gt_mask, spacing_zyx, min_short_axis_mm)
+    if not lesions:
+        return None, 0, 0
+    lesion_dice: list[float] = []
+    total = 0
+    hits = 0
+    for lesion_mask in lesions:
+        overlaps_mixed = np.logical_and(lesion_mask, pred_mixed).any()
+        overlaps_pure = np.logical_and(lesion_mask, pred_pure).any()
+        if overlaps_mixed and not overlaps_pure:
+            continue
+        total += 1
+        if not overlaps_pure:
+            continue
+        lesion_pred = pred_components_overlapping_gt(pred_pure, lesion_mask)
+        lesion_dice.append(dice_score(lesion_mask, lesion_pred))
+        hits += 1
+    if not lesion_dice:
+        return None, total, hits
+    return float(np.mean(lesion_dice)), total, hits
+
+
+def compute_dice_by_label(
+    gt: np.ndarray,
+    pred: np.ndarray,
+    spacing_zyx: tuple[float, float, float],
+    min_short_axis_mm: float,
+) -> tuple[dict[int, float], dict[int, int], dict[int, int]]:
+    labels = [int(x) for x in np.unique(gt) if int(x) != 0]
+    pred_bin = pred > 0
+    dice_by_label: dict[int, float] = {}
+    lesion_counts: dict[int, int] = {}
+    hit_counts: dict[int, int] = {}
+    for label in labels:
+        gt_mask = gt == label  # ??????gt
+        pred_pure, pred_mixed = pred_components_for_label(pred_bin, gt, label)
+        mean_dice, total, hits = mean_lesion_dice(
+            gt_mask, pred_pure, pred_mixed, spacing_zyx, min_short_axis_mm
+        )
+        lesion_counts[label] = total
+        hit_counts[label] = hits
+        if mean_dice is not None:
+            dice_by_label[label] = mean_dice
+    return dice_by_label, lesion_counts, hit_counts
+
+
+def compute_recall_by_label(
+    gt: np.ndarray,
+    pred: np.ndarray,
+    spacing_zyx: tuple[float, float, float],
+    min_short_axis_mm: float,
+) -> dict[int, float]:
+    labels = [int(x) for x in np.unique(gt) if int(x) != 0]
+    pred_bin = pred > 0
+    recall_by_label: dict[int, float] = {}
+    for label in labels:
+        gt_mask = gt == label
+        pred_pure, pred_mixed = pred_components_for_label(pred_bin, gt, label)
+        lesions = iter_gt_lesions(gt_mask, spacing_zyx, min_short_axis_mm)
+        if not lesions:
+            continue
+        hits = []
+        for lesion_mask in lesions:
+            overlaps_mixed = np.logical_and(lesion_mask, pred_mixed).any()
+            overlaps_pure = np.logical_and(lesion_mask, pred_pure).any()
+            if overlaps_mixed and not overlaps_pure:
+                continue
+            if not overlaps_pure:
+                hits.append(0.0)
+                continue
+            lesion_pred = pred_components_overlapping_gt(pred_pure, lesion_mask)
+            hits.append(1.0 if np.logical_and(lesion_mask, lesion_pred).any() else 0.0)
+        if hits:
+            recall_by_label[label] = float(np.mean(hits))
+    return recall_by_label
+
+
+def compute_recall_by_lesion(gt: np.ndarray, pred: np.ndarray) -> tuple[int, int, float | None]:
+    gt_bin = gt > 0
+    pred_bin = pred > 0
+    structure = _connectivity_structure(gt_bin.ndim)
+    labeled, num = ndi.label(gt_bin, structure=structure)
+    if num == 0:
+        return 0, 0, None
+    hits = 0
+    for lesion_id in range(1, num + 1):
+        lesion_mask = labeled == lesion_id
+        if np.logical_and(lesion_mask, pred_bin).any():
+            hits += 1
+    recall = hits / num
+    return num, hits, recall
+
+
+def summarize_cases(
+    case_pairs: Iterable[tuple[str, Path, Path]],
+    min_short_axis_mm: float,
+) -> tuple[list[dict[str, object]], list[str], dict[int, list[float]], dict[int, list[float]]]:
+    rows: list[dict[str, object]] = []
+    empty_gt_cases: list[str] = []
+    station_dice: dict[int, list[float]] = {}
+    station_recall: dict[int, list[float]] = {}
+    for case_name, gt_path, pred_path in case_pairs:
+        gt, spacing_zyx = load_nifti_array_and_spacing(gt_path)
+        pred, _ = load_nifti_array_and_spacing(pred_path)
+        dice_by_label, lesion_counts, hit_counts = compute_dice_by_label(
+            gt, pred, spacing_zyx, min_short_axis_mm
+        )
+        recall_by_label = compute_recall_by_label(gt, pred, spacing_zyx, min_short_axis_mm)
+
+        if not dice_by_label and not recall_by_label:
+            empty_gt_cases.append(case_name)
+
+        for label, value in dice_by_label.items():
+            station_dice.setdefault(label, []).append(value)
+        for label, value in recall_by_label.items():
+            station_recall.setdefault(label, []).append(value)
+
+        mean_dice = float(np.mean(list(dice_by_label.values()))) if dice_by_label else None
+        mean_recall = float(np.mean(list(recall_by_label.values()))) if recall_by_label else None
+        rows.append(
+            {
+                "case": case_name,
+                "gt_labels": sorted(dice_by_label.keys()),
+                "dice_by_label": dice_by_label,
+                "mean_dice": mean_dice,
+                "recall_by_label": recall_by_label,
+                "mean_recall": mean_recall,
+                "lesion_count_by_label": lesion_counts,
+                "hit_lesion_count_by_label": hit_counts,
+            }
+        )
+    return rows, empty_gt_cases, station_dice, station_recall
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Compute Dice (by gt label) and lesion recall for matching cases"
+    )
+    parser.add_argument(
+        "--gt-dir",
+        default="test_label_witstation",
+        help="GT directory with .nii.gz labels",
+    )
+    parser.add_argument(
+        "--pred-dir",
+        default="predictions",
+        help="Prediction directory with .nii.gz masks",
+    )
+    parser.add_argument(
+        "--output-csv",
+        default="metrics.csv",
+        help="Path to output CSV",
+    )
+    parser.add_argument(
+        "--min-short-axis-mm",
+        type=float,
+        default=5.0,
+        help="Only lesions with short axis > this value are included",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    gt_dir = Path(args.gt_dir)
+    pred_dir = Path(args.pred_dir)
+
+    gt_cases = iter_cases(gt_dir)
+    pred_cases = iter_cases(pred_dir)
+
+    common = sorted(set(gt_cases).intersection(pred_cases))
+    print("common count:", len(common))
+
+    case_pairs = [(name, gt_cases[name], pred_cases[name]) for name in common]
+    rows, empty_gt_cases, station_dice, station_recall = summarize_cases(
+        case_pairs, args.min_short_axis_mm
+    )
+
+    with Path(args.output_csv).open("w", newline="") as f:
+        writer = csv.DictWriter(
+            f,
+            fieldnames=list(rows[0].keys()) if rows else [],
+        )
+        if rows:
+            writer.writeheader()
+            for row in rows:
+                row_copy = dict(row)
+                row_copy["gt_labels"] = json.dumps(row_copy["gt_labels"], ensure_ascii=False)
+                row_copy["dice_by_label"] = json.dumps(
+                    row_copy["dice_by_label"], ensure_ascii=False
+                )
+                row_copy["recall_by_label"] = json.dumps(
+                    row_copy["recall_by_label"], ensure_ascii=False
+                )
+                row_copy["lesion_count_by_label"] = json.dumps(
+                    row_copy["lesion_count_by_label"], ensure_ascii=False
+                )
+                row_copy["hit_lesion_count_by_label"] = json.dumps(
+                    row_copy["hit_lesion_count_by_label"], ensure_ascii=False
+                )
+                writer.writerow(row_copy)
+
+    station_csv = Path(args.output_csv).with_suffix(".station_summary.csv")
+    all_labels = sorted({*station_dice.keys(), *station_recall.keys()})
+    with station_csv.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["label", "mean_dice", "mean_recall"])
+        writer.writeheader()
+        for label in all_labels:
+            mean_dice = station_dice.get(label)
+            mean_recall = station_recall.get(label)
+            writer.writerow(
+                {
+                    "label": label,
+                    "mean_dice": float(np.mean(mean_dice)) if mean_dice else None,
+                    "mean_recall": float(np.mean(mean_recall)) if mean_recall else None,
+                }
+            )
+
+if __name__ == "__main__":
+    main()
